@@ -8,7 +8,7 @@ import type { WorkbookRef } from "@/lib/workbookLayout";
 import { WheelPicker } from "@/components/WheelPicker";
 import { Button } from "@/components/ui/button";
 import { ServicePanel } from "@/components/ServicePanel";
-import { compareDeadlines, isOilService, serviceStats, yearStats } from "@/lib/maintenance";
+import { compareDeadlines, isOilService, oilDue, serviceStats, yearStats } from "@/lib/maintenance";
 import {
   MONTHS, useFleet, actions, newDevice, latestUpTo, monthStats, cumulative, daysLeft, expiryState, uid, lastOdometer, openYear, closeYear,
   type Device, type Row,
@@ -128,18 +128,27 @@ function Index() {
   }, []);
 
   /** A Drive-fájl beolvasása az appba kérdések nélkül (okmányok, beállítások, sorrend megmaradnak) */
-  async function applyDriveFile(ref: WorkbookRef) {
+  /** A Drive-táblázat az irányadó: betöltés háttérszálon, háromutas összefésüléssel (a közben szerkesztett részek megmaradnak) */
+  async function applyDriveFile(ref: WorkbookRef, y: number) {
     const { downloadFile } = await import("@/lib/drive");
-    const base = devicesRef.current; // az állapot a betöltés indulásakor
+    const start = devicesRef.current; // az állapot a betöltés indulásakor
     const { blob, meta } = await downloadFile(ref.driveId!, { silent: true });
-    const { mergeImport, reconcileRefresh } = await import("@/lib/importXlsx");
-    const { parseBufferAsync } = await import("@/lib/xlsxWorkerClient"); // háttérszál: a felület közben használható marad
-    const parsed = await parseBufferAsync(await blob.arrayBuffer());
-    if (!parsed.length) throw new Error("A táblázatban nem találtam eszközt.");
-    const merged = mergeImport(base, parsed, true, () => false).devices;
-    // Amit közben szerkesztettél, megmarad; ami nem változott, az frissül a Drive-fájl szerint
-    actions.replaceAll(reconcileRefresh(base, devicesRef.current, merged), { ...ref, name: meta.name }, false);
+    const { reconcileWithTable } = await import("@/lib/exportXlsx");
+    const { reconcileRefresh } = await import("@/lib/importXlsx");
+    const { saveBase } = await import("@/lib/syncBase");
+    const { table, result, found } = await reconcileWithTable(start, y, await blob.arrayBuffer(), "load");
+    if (!found) throw new Error("A táblázatban nem találtam eszközt.");
+    // Az appban lévő, még nem szinkronizált módosítás nem vész el, és a következő szinkronnál a táblázatba kerül
+    const pending = JSON.stringify(result) !== JSON.stringify(table);
+    actions.replaceAll(reconcileRefresh(start, devicesRef.current, result), { ...ref, name: meta.name }, pending);
+    saveBase(y, table);
   }
+  /** A szinkron eredménye (a táblázatban közben pótolt adatokkal) az appba; a közben szerkesztett részek megmaradnak */
+  const applySynced = async (start: Device[], result: Device[]) => {
+    if (JSON.stringify(result) === JSON.stringify(start)) return;
+    const { reconcileRefresh } = await import("@/lib/importXlsx");
+    actions.replaceAll(reconcileRefresh(start, devicesRef.current, result), undefined, false);
+  };
 
   // Bejelentkezés után: az adott év táblázatának megkeresése és azonnali betöltése, felhasználói beavatkozás nélkül
   useEffect(() => {
@@ -161,11 +170,13 @@ function Index() {
         if (isDirty(y)) {
           // Offline módosítások: előbb feltöltjük a Drive-ba, hogy a régebbi fájl ne írja felül őket
           const { saveWorkbookToDrive } = await import("@/lib/exportXlsx");
-          await saveWorkbookToDrive(devicesRef.current, y, ref, { silent: true });
+          const startDevs = devicesRef.current;
+          const result = await saveWorkbookToDrive(startDevs, y, ref, { silent: true });
           if (stale) return;
           setDirty(y, false);
+          await applySynced(startDevs, result);
         } else {
-          await applyDriveFile(ref);
+          await applyDriveFile(ref, y);
           if (stale) return;
         }
         autoLoaded.current = key;
@@ -187,8 +198,9 @@ function Index() {
         setDriveSync({ state: "saving" });
         try {
           const { saveWorkbookToDrive } = await import("@/lib/exportXlsx");
-          await saveWorkbookToDrive(devs, y, ref, { silent: true });
+          const result = await saveWorkbookToDrive(devs, y, ref, { silent: true });
           syncedRev.current = r; setDirty(y, false);
+          await applySynced(devs, result);
           setDriveSync({ state: "ok" });
         } catch (error) { setDriveSync({ state: "error", msg: error instanceof Error ? error.message : "Szinkronhiba" }); }
       });
@@ -221,8 +233,8 @@ function Index() {
       const r = mergeFile(base, parsed, (p, d) => confirm(`A fájlban „${p.plate}" szerepel. Azonos ezzel az eszközzel: „${d.plate}"?`));
       if (yf?.driveId && isSignedIn()) {
         const { saveWorkbookToDrive } = await import("@/lib/exportXlsx");
-        await saveWorkbookToDrive(r.devices, year, yf);
-        actions.replaceAll(reconcileRefresh(base, devicesRef.current, r.devices), undefined, false);
+        const result = await saveWorkbookToDrive(r.devices, year, yf);
+        actions.replaceAll(reconcileRefresh(base, devicesRef.current, result), undefined, false);
         syncedRev.current = rev; setDirty(year, false); setDriveSync({ state: "ok" });
         flash(`Beleolvasztva és feltöltve a Drive-ba (${r.updated} frissítve, ${r.added} új)`);
       } else {
@@ -235,27 +247,51 @@ function Index() {
   const saveDrive = () => guarded(async () => {
     if (year == null || !yf?.driveId) return;
     const { saveWorkbookToDrive } = await import("@/lib/exportXlsx");
-    await saveWorkbookToDrive(devices, year, yf);
+    const result = await saveWorkbookToDrive(devices, year, yf);
     syncedRev.current = rev; setDirty(year, false); setDriveSync({ state: "ok" });
+    await applySynced(devices, result);
     flash("Feltöltve a Drive-ba");
   }, "Feltöltés a Drive-ra…");
-  /** Új év: lezárás, majd az új évhez a Drive-mappában a következő évszámú táblázat (szükség esetén az előző másolata) */
+  /**
+   * Új év: a Drive-táblázat (a friss, irányadó állapot) alapján létrejön a következő évi táblázat (pl. 2026.xlsx → 2027.xlsx):
+   * ugyanazok az eszközök és csak azok, január a decemberi záró állással indul, a göngyölítés minden hónapban függvény.
+   */
   const newYear = async () => {
     const oldYear = year, oldFile = yf;
-    await closeYear();
-    if (oldYear == null || !oldFile?.driveId) return;
+    if (oldYear == null) return;
+    if (!oldFile?.driveId) { // Drive nélkül a régi menet
+      if (confirm(`${oldYear} lezárása: az összes eszköz teljes éve elmentésre és zárolásra kerül (később visszanézhető), majd független ${oldYear + 1}. év indul üres hónapokkal. Az eszközök, okmányok és a nyitó állás átkerülnek. Folytatod?`)) await closeYear();
+      return;
+    }
+    const ny = oldYear + 1;
+    const stem = oldFile.name.replace(/\.xlsx$/i, "");
+    const name = (stem.includes(String(oldYear)) ? stem.replace(String(oldYear), String(ny)) : `${stem} ${ny}`) + ".xlsx";
+    if (!confirm(`Új év: létrejön a(z) „${name}” táblázat a Drive-mappában, ugyanazokkal az eszközökkel, az ${oldYear}. decemberi záró állapotával indulva. Az ${oldYear}-es év lezárul. Folytatod?`)) return;
     await guarded(async () => {
-      const ny = oldYear + 1;
-      const { searchXlsx, copyFile } = await import("@/lib/drive");
+      const { searchXlsx, downloadFile, createFile } = await import("@/lib/drive");
+      const { saveWorkbookToDrive } = await import("@/lib/exportXlsx");
+      const { buildNextYearAsync } = await import("@/lib/xlsxWorkerClient");
+      // 1) az app módosításai a táblázatba (a táblázat marad az irányadó), majd a friss táblázat letöltése
+      const startDevs = devicesRef.current;
+      const synced = await saveWorkbookToDrive(startDevs, oldYear, oldFile);
+      await applySynced(startDevs, synced);
+      let ref: WorkbookRef;
       const existing = (await searchXlsx("")).find((f) => f.name.includes(String(ny)));
-      if (existing) { setYearFile({ year: ny, ref: { path: "", name: existing.name, driveId: existing.id } }); return; }
-      if (!confirm(`Nincs ${ny}-es táblázat a Drive-mappában. Létrehozzam a(z) „${oldFile.name}” másolataként?`)) return;
-      const base = oldFile.name.replace(/\.xlsx$/i, "");
-      const name = (base.includes(String(oldYear)) ? base.replace(String(oldYear), String(ny)) : `${base} ${ny}`) + ".xlsx";
-      const f = await copyFile(oldFile.driveId!, name);
-      setYearFile({ year: ny, ref: { path: "", name: f.name, driveId: f.id } });
+      if (existing) ref = { path: "", name: existing.name, driveId: existing.id };
+      else {
+        const { blob } = await downloadFile(oldFile.driveId!);
+        // 2) a megtartott eszközök decemberi záró állapota (óraállás, évi keret, olajcsere esedékessége)
+        const keep = synced.filter((d) => d.removedFrom == null).map((d) => {
+          const oil = oilDue(d);
+          return { plate: d.plate, odometer: lastOdometer(d), ...(d.yearlyAllowed ? { yearlyAllowed: d.yearlyAllowed } : {}), ...(oil ? { oilDue: oil } : {}) };
+        });
+        const created = await createFile(name, await buildNextYearAsync(await blob.arrayBuffer(), keep));
+        ref = { path: "", name: created.name, driveId: created.id };
+      }
+      setYearFile({ year: ny, ref });
+      await closeYear();
       actions.touch();
-    });
+    }, "Új év előkészítése…");
   };
   const driveText = !signedIn ? "" : fileState.state === "searching" ? "Drive: keresés…" : fileState.state === "loading" ? "Drive: betöltés…" : driveSync.state === "saving" ? "Drive: feltöltés…"
     : fileState.state === "error" ? (offline ? "" : "Drive hiba") : driveSync.state === "error" ? "Drive: szinkron vár" : "";
@@ -351,7 +387,7 @@ function Index() {
           </div>
         )}
         {!closed && year != null && (
-          <button onClick={() => { if (confirm(`${year} lezárása: az összes eszköz teljes éve elmentésre és zárolásra kerül (később visszanézhető), majd független ${year + 1}. év indul üres hónapokkal. Az eszközök, okmányok és a nyitó állás átkerülnek. Folytatod?`)) void newYear(); }}
+          <button onClick={() => void newYear()}
             className="flex items-center gap-1 rounded-md bg-primary px-2 py-0.5 font-semibold text-primary-foreground"><CalendarPlus className="size-3" />Új év</button>
         )}
       </div>

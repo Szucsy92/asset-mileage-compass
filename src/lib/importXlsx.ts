@@ -1,14 +1,9 @@
 import { newDevice, uid, type Device, type Row } from "@/lib/fleet";
 import { isOilService, oilDue, serviceDue, type Service } from "@/lib/maintenance";
 import { norm } from "@/lib/text";
-import { parseBuffer, type Extras, type Parsed } from "@/lib/xlsxParse";
+import type { Extras, Parsed } from "@/lib/xlsxParse";
 
 export type { Extras, Parsed };
-
-/** Az eredeti nyilvántartó táblázat beolvasása fájlból (tesztekhez és tartalékként; az app háttérszálon olvas) */
-export async function parseWorkbook(file: File): Promise<Parsed[]> {
-  return parseBuffer(await file.arrayBuffer());
-}
 
 /** Összefésülés: a fájlban szereplő eszközök minden hónapja frissül, okmányok/beállítások megmaradnak */
 const similar = (a: string, b: string) => { const x = norm(a), y = norm(b); return x.length >= 4 && y.length >= 4 && (x.includes(y) || y.includes(x)); };
@@ -125,5 +120,39 @@ export function reconcileRefresh(base: Device[], current: Device[], merged: Devi
   });
   // A fájlból újonnan érkezett eszközök (még nincsenek az appban)
   for (const m of merged) if (!current.some((c) => c.id === m.id) && !base.some((b) => b.id === m.id)) out.push(m);
+  return out;
+}
+
+const rowSig = (rows: Row[] | undefined) => JSON.stringify((rows ?? []).map((r) => [r.docNo, r.odometer, r.km, r.weightedKm, r.fuel, r.diff]));
+const sameJson = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * A táblázat az irányadó. Háromutas összefésülés: base = a táblázat utoljára ismert állapota, current = az app,
+ * table = a táblázat most (az app adataira alkalmazva). Részenként (havi sorok, fejléc-értékek):
+ * ha az app nem változtatott, a táblázat értéke él (benne a táblázatban közben pótolt adatok);
+ * ha csak az app változtatott, az app módosítása kerül a táblázatba; ha mindkettő, a táblázat marad.
+ */
+export function threeWay(base: Device[], current: Device[], table: Device[]): Device[] {
+  const pick = <T,>(a: T, b: T, t: T, same: (x: T, y: T) => boolean = sameJson): T => (same(a, b) ? t : same(t, b) ? a : t);
+  const out = current.map((cur) => {
+    const t = table.find((x) => x.id === cur.id);
+    if (!t) return cur;
+    const b = base.find((x) => x.id === cur.id) ?? t; // nincs alap: a táblázat állapota → az app módosítása érvényes
+    const months: Record<number, Row[]> = {};
+    for (let m = 0; m < 12; m++) {
+      const rows = pick<Row[]>(cur.months[m] ?? [], b.months[m] ?? [], t.months[m] ?? [], (x, y) => rowSig(x) === rowSig(y));
+      if (rows.length) months[m] = rows;
+    }
+    let next: Device = {
+      ...cur, months,
+      type: pick(cur.type, b.type, t.type), category: pick(cur.category, b.category, t.category),
+      startOdometer: pick(cur.startOdometer, b.startOdometer, t.startOdometer), yearlyAllowed: pick(cur.yearlyAllowed, b.yearlyAllowed, t.yearlyAllowed),
+    };
+    if (t.removedFrom != null) next = { ...next, removedFrom: t.removedFrom };
+    const oil = pick<number | null>(oilDue(cur), oilDue(b), oilDue(t));
+    if (oil != null && oil !== oilDue(next)) next = { ...next, ...withOilDue(next, oil) };
+    return next;
+  });
+  for (const t of table) if (!current.some((c) => c.id === t.id)) out.push(t);
   return out;
 }

@@ -61,11 +61,14 @@ export async function uploadFile(id: string, blob: Blob, o: DriveOpts = {}): Pro
   return ((await res.json()) as { modifiedTime: string }).modifiedTime;
 }
 
-/** A fájl másolata a közös mappában (új év táblázatához) */
-export async function copyFile(id: string, name: string, o: DriveOpts = {}): Promise<DriveFile> {
+/** Új táblázat létrehozása a közös mappában (új év) */
+export async function createFile(name: string, blob: Blob, o: DriveOpts = {}): Promise<DriveFile> {
+  const boundary = `xlsx${Math.random().toString(36).slice(2)}`;
+  const meta = JSON.stringify({ name, parents: [DEFAULT_FOLDER_ID], mimeType: XLSX_MIME });
+  const body = new Blob([`--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${meta}\r\n--${boundary}\r\nContent-Type: ${XLSX_MIME}\r\n\r\n`, blob, `\r\n--${boundary}--`]);
   const res = await call(
-    `${API}/files/${encodeURIComponent(id)}/copy?supportsAllDrives=true&fields=${encodeURIComponent(FIELDS)}`,
-    { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ name, parents: [DEFAULT_FOLDER_ID] }) },
+    `https://www.googleapis.com/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=${encodeURIComponent(FIELDS)}`,
+    { method: "POST", headers: { "Content-Type": `multipart/related; boundary=${boundary}` }, body },
     o,
   );
   return toFile((await res.json()) as ApiFile);

@@ -5,7 +5,7 @@ import { oilDue } from "@/lib/maintenance";
 import { EXTRAS_MARKER, findBlocks, normalizePlate, sheetGrid } from "@/lib/workbookLayout";
 
 /** Az app adatainak beírása a táblázatba. Tiszta függvény: háttérszálban is fut. */
-export async function buildWorkbook(devices: Device[], year: number, source: ArrayBuffer): Promise<Blob> {
+export async function buildWorkbook(devices: Device[], year: number, source: ArrayBuffer, table?: Device[]): Promise<Blob> {
   const { default: Populate } = await import("xlsx-populate/browser/xlsx-populate-no-encryption.min.js");
   const sourceBook = XLSX.read(source, { type: "array", cellFormula: true });
   const wb = await Populate.fromDataAsync(source);
@@ -39,11 +39,15 @@ export async function buildWorkbook(devices: Device[], year: number, source: Arr
         const cell = sheet.cell(r, c);
         if ((!sourceSheet[address]?.f || cleared.has(address)) && !cell.formula()) cell.value(value);
       };
-      write(block.row + 1, block.col + 3, d.type);
-      write(block.row + 2, block.col + 3, d.category);
-      write(block.row + 3, block.col + 3, d.yearlyAllowed || undefined);
-      write(block.row + 8, block.col + 3, oilDue(d) || undefined); // E9: olajcsere esedékes állása (a táblázat számolja a hátralévő km-t)
-      if (m === 0) write(block.row + 12, block.col + 1, d.startOdometer);
+      // A táblázat az irányadó: ha a táblázat jelenlegi állapota (table) ismert, csak az appban módosult értékek íródnak be,
+      // az app üres/0 értéke sosem írja felül a táblázatban (pl. útközben pótolt) adatot.
+      const t = table?.find((x) => x.id === d.id);
+      const changed = (a: unknown, b: unknown) => !t || JSON.stringify(a) !== JSON.stringify(b);
+      if (changed(d.type, t?.type)) write(block.row + 1, block.col + 3, d.type);
+      if (changed(d.category, t?.category)) write(block.row + 2, block.col + 3, d.category);
+      if (changed(d.yearlyAllowed, t?.yearlyAllowed)) write(block.row + 3, block.col + 3, d.yearlyAllowed || undefined);
+      if (changed(oilDue(d), t ? oilDue(t) : null)) write(block.row + 8, block.col + 3, oilDue(d) || undefined); // E9: olajcsere esedékes állása
+      if (m === 0 && changed(d.startOdometer, t?.startOdometer)) write(block.row + 12, block.col + 1, d.startOdometer);
       // Hátralévő km (éves keret, olajcsere): a táblázat saját képlete. Ha a sablonban még nincs, pótoljuk.
       // (A sárga/piros jelzés feltételes formázás, azt csak a kész táblázat tartalmazza.)
       const L = (k: number) => XLSX.utils.encode_col(block.col - 1 + k);
@@ -71,6 +75,9 @@ export async function buildWorkbook(devices: Device[], year: number, source: Arr
         }
         if (offset != null) assigned.set(offset, row);
       }
+      const rowSig = (list: typeof rows) => JSON.stringify(list.map((r) => [r.docNo, r.odometer, r.km, r.weightedKm, r.fuel, r.diff]));
+      // Módosítatlan hónap: a táblázat sorait nem érintjük (törölt eszköz hónapjai kivétel: azokat ki kell üríteni)
+      if (t && !gone && rowSig(rows) === rowSig(t.months[m] ?? [])) continue;
       for (let offset = 0; offset < 31; offset++) {
         const row = assigned.get(offset);
         const values = row ? [row.docNo, row.odometer, row.km, row.weightedKm, row.fuel, row.diff] : Array(6).fill(undefined);

@@ -1,5 +1,6 @@
 import type { Device } from "@/lib/fleet";
 import type { Parsed } from "@/lib/xlsxParse";
+import type { NextYearDevice } from "@/lib/xlsxNextYear";
 
 type Pending = { resolve: (v: unknown) => void; reject: (e: Error) => void; timer: ReturnType<typeof setTimeout> };
 let worker: Worker | null = null;
@@ -45,11 +46,20 @@ export async function parseBufferAsync(buffer: ArrayBuffer): Promise<Parsed[]> {
   return parseBuffer(buffer);
 }
 
-/** Kiírás háttérszálon; ha a háttérszál nem elérhető vagy elbukik, a fő szálon újrapróbálja. */
-export async function buildWorkbookAsync(devices: Device[], year: number, buffer: ArrayBuffer): Promise<Blob> {
+/** Kiírás háttérszálon; ha a háttérszál nem elérhető vagy elbukik, a fő szálon újrapróbálja. A table a táblázat jelenlegi állapota (csak a módosult részek íródnak). */
+export async function buildWorkbookAsync(devices: Device[], year: number, buffer: ArrayBuffer, table?: Device[]): Promise<Blob> {
   if (typeof Worker !== "undefined") {
-    try { const copy = buffer.slice(0); return await run<Blob>({ kind: "build", devices, year, buffer: copy }, copy); } catch { /* tartalék: fő szál */ }
+    try { const copy = buffer.slice(0); return await run<Blob>({ kind: "build", devices, year, buffer: copy, ...(table ? { table } : {}) }, copy); } catch { /* tartalék: fő szál */ }
   }
   const { buildWorkbook } = await import("./xlsxBuild");
-  return buildWorkbook(devices, year, buffer);
+  return buildWorkbook(devices, year, buffer, table);
+}
+
+/** Az új év táblázata az előző évi táblázatból (decemberi zárással indul); háttérszálon, tartalékkal a fő szálon. */
+export async function buildNextYearAsync(buffer: ArrayBuffer, keep: NextYearDevice[]): Promise<Blob> {
+  if (typeof Worker !== "undefined") {
+    try { const copy = buffer.slice(0); return await run<Blob>({ kind: "nextyear", keep, buffer: copy }, copy); } catch { /* tartalék: fő szál */ }
+  }
+  const { buildNextYearWorkbook } = await import("./xlsxNextYear");
+  return buildNextYearWorkbook(buffer, keep);
 }

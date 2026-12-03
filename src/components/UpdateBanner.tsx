@@ -105,25 +105,38 @@ export function UpdateBanner() {
 
   if (!latest) return null;
   const busy = status.startsWith("Letöltés");
+  const pct = busy ? Number(/(\d+)%/.exec(status)?.[1] ?? 0) : 0;
+  const close = () => { setLatest(null); setStatus(""); };
+  // Felugró ablak: Később / Letöltés, a letöltés és a telepítés az appon belül történik
   return (
-    <div className="fixed inset-x-3 top-[calc(0.75rem+var(--safe-top))] z-50 flex items-center gap-3 rounded-2xl border border-border bg-card p-3 text-sm text-card-foreground shadow-lg">
-      <span className="flex-1">{status || `Újabb változat érhető el (${latest.version}).`}</span>
-      {latest.native ? (
-        <button
-          disabled={busy}
-          onClick={() => { setStatus("Letöltés… 0%"); native()?.download(latest.url); }}
-          className="rounded-xl bg-primary px-3 py-1.5 font-medium text-primary-foreground disabled:opacity-60"
-        >
-          Frissítés
-        </button>
-      ) : (
-        <a href={latest.url} className="rounded-xl bg-primary px-3 py-1.5 font-medium text-primary-foreground">
-          Frissítés
-        </a>
-      )}
-      <button onClick={() => { setLatest(null); setStatus(""); }} aria-label="Bezárás" className="px-1 text-muted-foreground">
-        ✕
-      </button>
+    <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-6" role="dialog" aria-modal="true" aria-labelledby="update-title">
+      <div className="w-full max-w-sm rounded-2xl border border-border bg-card p-5 text-card-foreground shadow-2xl">
+        <h2 id="update-title" className="text-lg font-semibold">Új frissítés elérhető</h2>
+        <p className="mt-1 text-sm text-muted-foreground">{status || `Verzió: ${latest.version}`}</p>
+        {busy && (
+          <div className="mt-4 h-2 overflow-hidden rounded-full bg-muted">
+            <div className="h-full rounded-full bg-primary transition-[width]" style={{ width: `${pct}%` }} />
+          </div>
+        )}
+        <div className="mt-5 flex justify-end gap-2">
+          <button onClick={close} disabled={busy} className="rounded-xl px-4 py-2 text-sm font-medium text-muted-foreground disabled:opacity-50">
+            Később
+          </button>
+          {latest.native ? (
+            <button
+              disabled={busy}
+              onClick={() => { setStatus("Letöltés… 0%"); native()?.download(latest.url); }}
+              className="rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground disabled:opacity-60"
+            >
+              {status && !busy ? "Újra" : "Letöltés"}
+            </button>
+          ) : (
+            <a href={latest.url} className="rounded-xl bg-primary px-4 py-2 text-sm font-medium text-primary-foreground">
+              Letöltés
+            </a>
+          )}
+        </div>
+      </div>
     </div>
   );
 }
